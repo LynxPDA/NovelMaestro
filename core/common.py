@@ -3132,8 +3132,8 @@ def _rf_llamacpp(mode: str, effort: str, budget: int,
 
     reasoning_budget_enabled — мастер-выключатель механизма бюджета: в
     сборках llama.cpp с --reasoning-budget-enable (по умолчанию выключен)
-    без него reasoning_budget_tokens молча игнорируется. Шлётся вместе с
-    бюджетом или текстом; старые сборки незнакомый ключ игнорируют."""
+    без него reasoning_budget_tokens молча игнорируется. Шлётся только при
+    бюджете > 0; старые сборки незнакомый ключ игнорируют."""
     if mode == "off":
         return {"reasoning_effort": "none"}
     body: dict = {}
@@ -3141,9 +3141,8 @@ def _rf_llamacpp(mode: str, effort: str, budget: int,
         body["reasoning_effort"] = effort
     if mode == "default" or effort == "none":
         return body
-    if budget > 0 or budget_message:
-        body["reasoning_budget_enabled"] = True
     if budget > 0:
+        body["reasoning_budget_enabled"] = True
         body["reasoning_budget_tokens"] = budget
     if budget_message:
         body["reasoning_budget_message"] = budget_message

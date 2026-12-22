@@ -2093,10 +2093,9 @@ def test_reasoning_fields_llamacpp_effort_budget_and_message():
         "reasoning_budget_enabled": True,
         "reasoning_budget_tokens": 2048,
         "reasoning_budget_message": "Хватит размышлять."}
-    # сообщение без бюджета — для сервера с --reasoning-budget
+    # сообщение без бюджета — для сервера с --reasoning-budget-enable
     assert C.reasoning_fields("on", "llamacpp", "", 0,
                               "  Хватит.  ") == {
-        "reasoning_budget_enabled": True,
         "reasoning_budget_message": "Хватит."}
     assert C.reasoning_fields("on", "llamacpp", "", 0, "") == {}
     # явный уровень в режиме решения сервера тоже уходит
