@@ -379,7 +379,7 @@ def test_build_pipeline_no_request_budget_argv():
         assert flag not in joined, flag
 
 
-def test_warn_missing_prompt_tag(tmp_path, monkeypatch):
+def test_warn_missing_prompt_tag_stage_only(tmp_path, monkeypatch):
     """Промпт стадии читается только из своего тега: есть тег — тишина,
     нет — предупреждение и встроенный промпт."""
     from web.pipeline import warn_missing_prompt_tag
@@ -810,6 +810,7 @@ def test_reasoning_registry_fields_match_core():
     assert list(by["reasoning_effort"]["options"]) == ["", *REASONING_EFFORTS]
     assert by["reasoning_effort"]["default"] in ("", *REASONING_EFFORTS)
     assert by["thinking_budget"]["type"] == "number"
+    assert by["thinking_budget_message"]["type"] == "text"
     assert by["llm_extra_body_json"]["type"] == "text"
     # у каждого select есть подпись — SPA рисует её в <option>
     for f in by.values():
@@ -821,7 +822,8 @@ def test_reasoning_effective_layers(monkeypatch, tmp_path):
     """Эффективный режим: os.environ > общий .env > дефолты реестра."""
     env = tmp_path / "sys.env"
     env.write_text("REASONING_MODE=off\nTHINKING_PROFILE=qwen\n"
-                   "REASONING_EFFORT=low\nTHINKING_BUDGET=1024\n",
+                   "REASONING_EFFORT=low\nTHINKING_BUDGET=1024\n"
+                   "THINKING_BUDGET_MESSAGE=Хватит.\n",
                    encoding="utf-8")
     for k in (*REASONING_ENV_KEYS, EXTRA_BODY_ENV_KEY):
         monkeypatch.delenv(k, raising=False)
@@ -830,6 +832,7 @@ def test_reasoning_effective_layers(monkeypatch, tmp_path):
     assert {k: core_settings.effective(k) for k in keys} == {
         "REASONING_MODE": "off", "THINKING_PROFILE": "qwen",
         "REASONING_EFFORT": "low", "THINKING_BUDGET": 1024,
+        "THINKING_BUDGET_MESSAGE": "Хватит.",
         EXTRA_BODY_ENV_KEY: ""}
     monkeypatch.setenv("REASONING_MODE", "on")
     assert core_settings.effective("REASONING_MODE") == "on"

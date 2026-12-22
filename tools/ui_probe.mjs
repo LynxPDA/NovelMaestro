@@ -328,6 +328,7 @@ function seedProjectsDir(dir) {
       "THINKING_PROFILE=openai",
       "REASONING_EFFORT=",
       "THINKING_BUDGET=0",
+      "THINKING_BUDGET_MESSAGE=",
       "LLM_EXTRA_BODY_JSON=",
     ].join("\n") + "\n",
     "utf-8",
@@ -1787,10 +1788,10 @@ async function main() {
     }
     // name контрола = КЛЮЧ .env (имена полей стадий не уникальны)
     const want = ["REASONING_MODE", "THINKING_PROFILE", "REASONING_EFFORT",
-      "THINKING_BUDGET", "LLM_EXTRA_BODY_JSON"];
+      "THINKING_BUDGET", "THINKING_BUDGET_MESSAGE", "LLM_EXTRA_BODY_JSON"];
     if (f.names.join(",") !== want.join(","))
       problems.push(`reasoning: поля ${f.names.join(",")}`);
-    if (f.kinds.join(",") !== "select,select,select,input,input")
+    if (f.kinds.join(",") !== "select,select,select,input,input,input")
       problems.push(`reasoning: контролы ${f.kinds.join(",")}`);
     if (f.opts[0] !== "default,on,off")
       problems.push(`reasoning: режимы «${f.opts[0]}»`);
@@ -1807,6 +1808,7 @@ async function main() {
     await card.locator('select[name="THINKING_PROFILE"]').selectOption("qwen");
     await card.locator('select[name="REASONING_EFFORT"]').selectOption("xhigh");
     await card.locator('input[name="THINKING_BUDGET"]').fill("2048");
+    await card.locator('input[name="THINKING_BUDGET_MESSAGE"]').fill("Хватит.");
     await card.locator('input[name="LLM_EXTRA_BODY_JSON"]').fill('{"top_k": 5}');
     // маска секрета — как значение: сервер такой ключ не трогает
     // кнопки «Сохранить» нет: изменённые поля уходят PUT'ом сами
@@ -1818,6 +1820,7 @@ async function main() {
       const lines = env.split("\n");
       for (const line of ["REASONING_MODE=on", "THINKING_PROFILE=qwen",
         "REASONING_EFFORT=xhigh", "THINKING_BUDGET=2048",
+        "THINKING_BUDGET_MESSAGE=Хватит.",
         'LLM_EXTRA_BODY_JSON={"top_k": 5}'])
         if (!lines.includes(line)) problems.push(`reasoning: в .env нет ${line}`);
       for (const keep of ["HOST=http://127.0.0.1:9/v1", "MODEL=probe-model",

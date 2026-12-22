@@ -2018,6 +2018,26 @@ def test_reasoning_fields_matrix(profile, mode, effort, budget, expect):
     assert C.reasoning_fields(mode, profile, effort, budget) == expect
 
 
+def test_reasoning_fields_llamacpp_budget_and_message():
+    """llama.cpp: жёсткий бюджет в токенах и текст завершения; уровень
+    рассуждения этот профиль не шлёт (шаблоны отвечают 400 на чужой уровень)."""
+    assert C.reasoning_fields("on", "llamacpp", "high", 2048) == {
+        "reasoning_budget_tokens": 2048}
+    assert C.reasoning_fields("on", "llamacpp", "", 2048,
+                              "Хватит размышлять.") == {
+        "reasoning_budget_tokens": 2048,
+        "reasoning_budget_message": "Хватит размышлять."}
+    # сообщение без бюджета — для сервера с --reasoning-budget
+    assert C.reasoning_fields("on", "llamacpp", "", 0,
+                              "  Хватит.  ") == {
+        "reasoning_budget_message": "Хватит."}
+    assert C.reasoning_fields("on", "llamacpp", "", 0, "") == {}
+    assert C.reasoning_fields("default", "llamacpp", "", 2048,
+                              "Хватит.") == {}
+    assert C.reasoning_fields("off", "llamacpp", "", 2048,
+                              "Хватит.") == {"reasoning_effort": "none"}
+
+
 def test_reasoning_fields_unknown_profile_is_openai():
     assert C.reasoning_fields("off", "neizvestno", "", 0) == (
         {"reasoning_effort": "none"})
@@ -2031,9 +2051,11 @@ def test_reasoning_fields_unknown_mode_is_default():
 
 def test_reasoning_fields_all_sends_every_key():
     """«all» — отдельный осознанный режим: ключи всех профилей разом."""
-    assert set(C.reasoning_fields("on", "all", "high", 2048)) == {
+    assert set(C.reasoning_fields("on", "all", "high", 2048,
+                                  "Хватит.")) == {
         "reasoning_effort", "thinking", "chat_template_kwargs",
-        "enable_thinking", "thinking_budget", "think", "reasoning"}
+        "enable_thinking", "thinking_budget", "think", "reasoning",
+        "reasoning_budget_tokens", "reasoning_budget_message"}
 
 
 def test_reasoning_settings_env_over_file(monkeypatch):
@@ -2044,14 +2066,17 @@ def test_reasoning_settings_env_over_file(monkeypatch):
     assert C.reasoning_settings({
         "REASONING_MODE": "off", "THINKING_PROFILE": "qwen",
         "REASONING_EFFORT": "low", "THINKING_BUDGET": "1024",
-    }) == {"mode": "on", "profile": "qwen", "effort": "low", "budget": 1024}
+        "THINKING_BUDGET_MESSAGE": "  Хватит.  ",
+    }) == {"mode": "on", "profile": "qwen", "effort": "low",
+          "budget": 1024, "budget_message": "Хватит."}
 
 
 def test_reasoning_settings_defaults_and_bad_budget(monkeypatch):
     for k in C.REASONING_ENV_KEYS:
         monkeypatch.delenv(k, raising=False)
     assert C.reasoning_settings({}) == {"mode": "default", "profile": "openai",
-                                       "effort": "", "budget": 0}
+                                       "effort": "", "budget": 0,
+                                       "budget_message": ""}
     assert C.reasoning_settings({"THINKING_BUDGET": "не число"})["budget"] == 0
 
 
@@ -2736,6 +2761,7 @@ def test_apply_flex_fix_keeps_line_breaks(text, old, new, expect_ok):
         return
     # ГЛАВНОЕ: мягкий путь не теряет ни одного переноса. Точный путь
     # правит форматирование по воле человека и проверкой не ограничен.
+    assert out is not None
     if old not in text:
         assert out.count("\n") == text.count("\n"), (text, out)
 

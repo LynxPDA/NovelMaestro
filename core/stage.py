@@ -107,8 +107,9 @@ def add_llm_args(parser: argparse.ArgumentParser, *,
                        help="Усилия рассуждения модели (пусто = сервер; "
                             "none — отключить).")
     # способ передачи рассуждений — ОБЩИЙ на весь конвейер (REASONING_MODE,
-    # THINKING_PROFILE, REASONING_EFFORT, THINKING_BUDGET в .env): флаги
-    # нужны, чтобы задать их разово в командной строке, а не на каждую стадию
+    # THINKING_PROFILE, REASONING_EFFORT, THINKING_BUDGET,
+    # THINKING_BUDGET_MESSAGE в .env): флаги нужны, чтобы задать их разово
+    # в командной строке, а не на каждую стадию
     group.add_argument("--reasoning_mode", default=None,
                        choices=list(REASONING_MODES),
                        help="Рассуждения модели: default — не трогать, "
@@ -120,6 +121,10 @@ def add_llm_args(parser: argparse.ArgumentParser, *,
     group.add_argument("--thinking_budget", type=int, default=None,
                        metavar="N",
                        help="Бюджет рассуждений, ТОКЕНЫ (0 = не отправлять).")
+    group.add_argument("--thinking_budget_message", default=None,
+                       metavar="TEXT",
+                       help="Текст завершения рассуждений при исчерпании "
+                            "бюджета (llama.cpp: reasoning_budget_message).")
     group.add_argument("--timeout", type=int, default=None,
                        help=f"Таймаут запроса, сек (пусто = общий TIMEOUT, "
                             f"встроенный {int(DEFAULT_TIMEOUT)}).")
@@ -174,6 +179,7 @@ class LlmProfile:
     reasoning_mode: str = "default"
     thinking_profile: str = "openai"
     thinking_budget: int = 0
+    thinking_budget_message: str = ""
     # выбор провайдера (роутеры OpenRouter-типа): {} — балансирует сам роутер
     provider: dict = field(default_factory=dict, compare=False)
     max_tokens: int = DEFAULT_MAX_TOKENS
@@ -204,7 +210,8 @@ class LlmProfile:
             reasoning={**reasoning_fields(self.reasoning_mode,
                                           self.thinking_profile,
                                           self.reasoning_effort or "",
-                                          self.thinking_budget),
+                                          self.thinking_budget,
+                                          self.thinking_budget_message),
                        **extra_body_fields(self.env_data, self.logger)},
             provider=self.provider,
             max_tokens=self.max_tokens,
@@ -245,7 +252,8 @@ def describe_profile(profile: LlmProfile) -> list:
         out.append(f"Температура: {p.temperature}")
     mode = _REASONING_LABELS.get(p.reasoning_mode, p.reasoning_mode)
     fields = reasoning_fields(p.reasoning_mode, p.thinking_profile,
-                              p.reasoning_effort or "", p.thinking_budget)
+                              p.reasoning_effort or "", p.thinking_budget,
+                              p.thinking_budget_message)
     if fields:
         keys = " ".join(f"{k}={v}" for k, v in fields.items())
         out.append(f"Рассуждения: {mode} (профиль {p.thinking_profile}) → {keys}")
@@ -324,6 +332,8 @@ def resolve_profile(args: argparse.Namespace, *, stage: str = "",  # noqa: ARG00
         reasoning_mode=_pick(args, "reasoning_mode", rs["mode"]),
         thinking_profile=_pick(args, "thinking_profile", rs["profile"]),
         thinking_budget=int(_pick(args, "thinking_budget", rs["budget"])),
+        thinking_budget_message=str(_pick(
+            args, "thinking_budget_message", rs["budget_message"]) or "").strip(),
         # маршрутизация провайдера — тоже послойный конфиг, флагов стадии нет
         provider=provider_settings(env_data),
         max_tokens=int(_pick(args, "max_tokens", llm["max_tokens"])),

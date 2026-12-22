@@ -2983,17 +2983,19 @@ def even_sample(items: list, n: int) -> list:
 REASONING_MODES: tuple[str, ...] = ("default", "on", "off")
 
 #: Ключи .env режима — ОБЩИЕ, без стадийного префикса: рассуждения
-#: принадлежат модели, а не стадии, и плодить четыре поля на девять стадий
+#: принадлежат модели, а не стадии, и плодить поля на девять стадий
 #: означало бы расхождение режимов внутри одного запуска.
 REASONING_ENV_KEYS: tuple[str, ...] = ("REASONING_MODE", "THINKING_PROFILE",
-                                       "REASONING_EFFORT", "THINKING_BUDGET")
+                                       "REASONING_EFFORT", "THINKING_BUDGET",
+                                       "THINKING_BUDGET_MESSAGE")
 
 #: Уровень рассуждения, который уходит при режиме «включены», а уровень не
 #: выбран: пустой ключ гибридные модели читают как «выключено».
 DEFAULT_REASONING_EFFORT = "low"
 
 
-def _rf_openai(mode: str, effort: str, budget: int) -> dict:
+def _rf_openai(mode: str, effort: str, budget: int,
+               budget_message: str = "") -> dict:
     """OpenAI-совместимые API: единый reasoning_effort. Уровень «none» и есть
     выключенные рассуждения.
 
@@ -3008,7 +3010,8 @@ def _rf_openai(mode: str, effort: str, budget: int) -> dict:
     return {"reasoning_effort": effort} if effort else {}
 
 
-def _rf_anthropic(mode: str, effort: str, budget: int) -> dict:
+def _rf_anthropic(mode: str, effort: str, budget: int,
+                  budget_message: str = "") -> dict:
     if mode == "default":
         return {}
     thinking: dict = {
@@ -3018,7 +3021,8 @@ def _rf_anthropic(mode: str, effort: str, budget: int) -> dict:
     return {"thinking": thinking}
 
 
-def _rf_qwen(mode: str, effort: str, budget: int) -> dict:
+def _rf_qwen(mode: str, effort: str, budget: int,
+             budget_message: str = "") -> dict:
     """Qwen3/DeepSeek под vLLM/SGLang/llama.cpp: ключ живёт в шаблоне чата."""
     if mode == "default":
         return {}
@@ -3026,7 +3030,8 @@ def _rf_qwen(mode: str, effort: str, budget: int) -> dict:
     return {"chat_template_kwargs": {"thinking": on, "enable_thinking": on}}
 
 
-def _rf_dashscope(mode: str, effort: str, budget: int) -> dict:
+def _rf_dashscope(mode: str, effort: str, budget: int,
+                  budget_message: str = "") -> dict:
     if mode == "default":
         return {}
     body: dict = {"enable_thinking": mode == "on"}
@@ -3035,11 +3040,13 @@ def _rf_dashscope(mode: str, effort: str, budget: int) -> dict:
     return body
 
 
-def _rf_ollama(mode: str, effort: str, budget: int) -> dict:
+def _rf_ollama(mode: str, effort: str, budget: int,
+               budget_message: str = "") -> dict:
     return {} if mode == "default" else {"think": mode == "on"}
 
 
-def _rf_openrouter(mode: str, effort: str, budget: int) -> dict:
+def _rf_openrouter(mode: str, effort: str, budget: int,
+                   budget_message: str = "") -> dict:
     """OpenRouter: только ОДНО из reasoning.effort и reasoning.max_tokens —
     роутеры отвечают «Only one of ... can be specified»."""
     if mode == "default":
@@ -3052,6 +3059,23 @@ def _rf_openrouter(mode: str, effort: str, budget: int) -> dict:
     return {"reasoning": reasoning}
 
 
+def _rf_llamacpp(mode: str, effort: str, budget: int,
+                 budget_message: str = "") -> dict:
+    """llama.cpp server: жёсткий бюджет размышлений в токенах и текст
+    завершения перед закрывающим тегом (reasoning_budget_tokens /
+    reasoning_budget_message); выключение — reasoning_effort=none."""
+    if mode == "default":
+        return {}
+    if mode == "off":
+        return {"reasoning_effort": "none"}
+    body: dict = {}
+    if budget > 0:
+        body["reasoning_budget_tokens"] = budget
+    if budget_message:
+        body["reasoning_budget_message"] = budget_message
+    return body
+
+
 #: Базовые профили: id → (название для интерфейса, сборщик ключей). Каждый
 #: отправляет только СВОИ ключи: незнакомый ключ часть серверов считает ошибкой
 #: запроса, поэтому «выложить все сразу» — отдельный осознанный режим.
@@ -3062,14 +3086,16 @@ _BASE_REASONING_PROFILES: dict = {
     "dashscope": ("DashScope (enable_thinking)", _rf_dashscope),
     "ollama": ("Ollama (think)", _rf_ollama),
     "openrouter": ("OpenRouter (reasoning.effort)", _rf_openrouter),
+    "llamacpp": ("llama.cpp (reasoning_budget_tokens)", _rf_llamacpp),
 }
 
 
-def _rf_all(mode: str, effort: str, budget: int) -> dict:
+def _rf_all(mode: str, effort: str, budget: int,
+            budget_message: str = "") -> dict:
     """Для серверов, молча игнорирующих чужие ключи."""
     body: dict = {}
     for _pid, (_label, build) in _BASE_REASONING_PROFILES.items():
-        body.update(build(mode, effort, budget))
+        body.update(build(mode, effort, budget, budget_message))
     return body
 
 
@@ -3088,17 +3114,20 @@ def _as_budget(value) -> int:
 
 
 def reasoning_fields(mode: str = "default", profile: str = "openai",
-                     effort: str = "", budget: object = 0) -> dict:
+                     effort: str = "", budget: object = 0,
+                     budget_message: str = "") -> dict:
     """Ключи reasoning/thinking для тела запроса; {} — дефолт сервера.
 
     Профиль выбирает СПОСОБ передачи (у провайдеров общего поля нет), mode —
     включены/выключены, effort — уровень (у openai он и есть весь режим),
-    budget — ТОКЕНЫ мышления (там, где он задаётся числом).
+    budget — ТОКЕНЫ мышления (там, где он задаётся числом), budget_message —
+    текст завершения рассуждений (llama.cpp: reasoning_budget_message).
     """
     build = REASONING_PROFILES.get(
         profile, REASONING_PROFILES["openai"])[1]
     return build(mode if mode in REASONING_MODES else "default",
-                 str(effort or "").strip(), _as_budget(budget))
+                 str(effort or "").strip(), _as_budget(budget),
+                 str(budget_message or "").strip())
 
 
 #: «свои поля тела»: то, чего не знает ни один профиль (свой сервер). Ключ
@@ -3154,6 +3183,7 @@ def reasoning_settings(env_data: dict | None = None,
         "profile": got["THINKING_PROFILE"] or "openai",
         "effort": got["REASONING_EFFORT"],
         "budget": _as_budget(got["THINKING_BUDGET"]),
+        "budget_message": got["THINKING_BUDGET_MESSAGE"],
     }
 
 

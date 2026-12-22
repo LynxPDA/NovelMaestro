@@ -39,7 +39,7 @@ LLM_NAMES = {
     "host", "api_key", "model", "timeout", "stream_timeout", "max_retries",
     "max_tokens", "temperature", "threads",
     "reasoning_mode", "thinking_profile", "reasoning_effort", "thinking_budget",
-    "llm_extra_body_json",
+    "thinking_budget_message", "llm_extra_body_json",
     # выбор провайдера — тоже общие LLM-ключи: маршрут относится к модели
     "provider_order", "provider_only", "provider_ignore",
     "provider_allow_fallbacks", "provider_country",

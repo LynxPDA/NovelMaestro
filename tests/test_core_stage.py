@@ -390,10 +390,12 @@ def test_setup_stage_custom_log_name(tmp_path, monkeypatch, env_file):
 def test_llm_args_include_reasoning_controls():
     """Флаги способа передачи рассуждений — часть общего блока LLM."""
     args = parser_with().parse_args(["--reasoning_mode", "on",
-                                     "--thinking_profile", "qwen",
-                                     "--thinking_budget", "2048"])
+                                     "--thinking_profile", "llamacpp",
+                                     "--thinking_budget", "2048",
+                                     "--thinking_budget_message", "Хватит."])
     assert (args.reasoning_mode, args.thinking_profile,
-            args.thinking_budget) == ("on", "qwen", 2048)
+            args.thinking_budget, args.thinking_budget_message) == (
+                "on", "llamacpp", 2048, "Хватит.")
 
 
 def test_reasoning_defaults_touch_nothing(env_file, monkeypatch):
@@ -406,6 +408,7 @@ def test_reasoning_defaults_touch_nothing(env_file, monkeypatch):
     prof = resolve(env_file, reasoning_mode="default", reasoning_effort="")
     assert prof.reasoning_mode == "default"
     assert prof.thinking_budget == 0 and prof.reasoning_effort == ""
+    assert prof.thinking_budget_message == ""
     assert st.reasoning_fields(prof.reasoning_mode, prof.thinking_profile,
                                prof.reasoning_effort or "",
                                prof.thinking_budget) == {}
@@ -422,6 +425,8 @@ def test_reasoning_registry_defaults_reach_profile(env_file, monkeypatch):
         cfg.BY_KEY["REASONING_MODE"].default,
         cfg.BY_KEY["THINKING_PROFILE"].default)
     assert prof.reasoning_effort == cfg.BY_KEY["REASONING_EFFORT"].default
+    assert prof.thinking_budget_message == (
+        cfg.BY_KEY["THINKING_BUDGET_MESSAGE"].default)
     fields = st.reasoning_fields(prof.reasoning_mode, prof.thinking_profile,
                                  prof.reasoning_effort or "",
                                  prof.thinking_budget)
@@ -436,14 +441,15 @@ def test_reasoning_env_keys_are_common(tmp_path, monkeypatch):
         "HOST=http://h\nMODEL=m\n"
         "REASONING_MODE=on\nTHINKING_PROFILE=anthropic\n"
         "REASONING_EFFORT=medium\nTHINKING_BUDGET=4096\n"
+        "THINKING_BUDGET_MESSAGE=Хватит размышлять.\n"
         "NER_CHECK_REASONING_MODE=off\n", encoding="utf-8")
     # стадийный ключ игнорируется: режим рассуждений один на весь запуск
-    for k in ("REASONING_MODE", "THINKING_PROFILE", "REASONING_EFFORT",
-              "THINKING_BUDGET"):
+    for k in C.REASONING_ENV_KEYS:
         monkeypatch.delenv(k, raising=False)
     prof = resolve(str(env), stage="ner_check")
     assert (prof.reasoning_mode, prof.thinking_profile) == ("on", "anthropic")
     assert (prof.reasoning_effort, prof.thinking_budget) == ("medium", 4096)
+    assert prof.thinking_budget_message == "Хватит размышлять."
 
 
 def test_reasoning_cli_wins_over_env(env_file, monkeypatch):
@@ -466,6 +472,7 @@ def test_profile_layers_reasoning_and_provider(tmp_path, env_file, monkeypatch):
     (tmp_path / cfg.PROFILES_NAME).write_text(json.dumps({"profiles": [{
         "id": "cloud", "name": "Облако", "values": {
             "REASONING_MODE": "on", "REASONING_EFFORT": "high",
+            "THINKING_BUDGET_MESSAGE": "Хватит.",
             "PROVIDER_ORDER": "DeepInfra, Google",
             "PROVIDER_ALLOW_FALLBACKS": "0"}}]}, ensure_ascii=False),
         encoding="utf-8")
@@ -476,6 +483,8 @@ def test_profile_layers_reasoning_and_provider(tmp_path, env_file, monkeypatch):
     monkeypatch.setenv(cfg.PROFILE_ENV, "cloud")
     prof = resolve(env_file, thinking_profile="openai")
     assert (prof.reasoning_mode, prof.reasoning_effort) == ("on", "high")
+    assert prof.thinking_budget_message == "Хватит."
+    assert plain.thinking_budget_message == ""
     # профиль перекрывает только свои поля: only из General остаётся
     assert prof.provider == {"order": ["deepinfra", "google"],
                              "only": ["openai"], "allow_fallbacks": False}
@@ -520,6 +529,33 @@ def test_profile_reasoning_extra_body_wins(recorder, monkeypatch):
                          env_data={"LLM_EXTRA_BODY_JSON": raw})
     prof.complete("п")
     assert recorder[0]["reasoning"] == {"reasoning_effort": "max", "top_k": 5}
+
+
+def test_profile_complete_sends_llamacpp_budget_and_message(recorder):
+    """Профиль llama.cpp шлёт жёсткий бюджет и текст завершения."""
+    prof = st.LlmProfile(base_url="http://h:1/v1", model="m",
+                         reasoning_mode="on", thinking_profile="llamacpp",
+                         reasoning_effort="high", thinking_budget=2048,
+                         thinking_budget_message="Хватит размышлять.")
+    prof.complete("п")
+    assert recorder[0]["reasoning"] == {
+        "reasoning_budget_tokens": 2048,
+        "reasoning_budget_message": "Хватит размышлять."}
+
+
+def test_profile_reasoning_extra_body_overrides_llamacpp(recorder, monkeypatch):
+    """Свои поля тела перекрывают и ключи llama.cpp-профиля."""
+    monkeypatch.delenv("LLM_EXTRA_BODY_JSON", raising=False)
+    prof = st.LlmProfile(base_url="http://h:1/v1", model="m",
+                         reasoning_mode="on", thinking_profile="llamacpp",
+                         thinking_budget=1024,
+                         thinking_budget_message="Хватит.",
+                         env_data={"LLM_EXTRA_BODY_JSON":
+                                   '{"reasoning_budget_tokens": 64}'})
+    prof.complete("п")
+    assert recorder[0]["reasoning"] == {
+        "reasoning_budget_tokens": 64,
+        "reasoning_budget_message": "Хватит."}
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -581,10 +617,20 @@ def test_describe_profile_prints_real_keys(mode, profile, effort, budget,
     assert needle in " | ".join(st.describe_profile(prof))
 
 
+def test_describe_profile_prints_llamacpp_budget_and_message():
+    """В логе llama.cpp — реальные ключи бюджета и текста завершения."""
+    prof = st.LlmProfile(base_url="http://h:1/v1", model="m",
+                         reasoning_mode="on", thinking_profile="llamacpp",
+                         thinking_budget=2048,
+                         thinking_budget_message="Хватит.")
+    text = " | ".join(st.describe_profile(prof))
+    assert "reasoning_budget_tokens=2048" in text
+    assert "reasoning_budget_message=Хватит." in text
+
+
 def test_resolve_profile_logs_config(tmp_path, monkeypatch, caplog):
     """Строки о конфиге пишет resolve_profile — стадия их не дублирует."""
-    for k in ("REASONING_MODE", "REASONING_EFFORT", "THINKING_PROFILE",
-              "THINKING_BUDGET"):
+    for k in C.REASONING_ENV_KEYS:
         monkeypatch.delenv(k, raising=False)
     env = tmp_path / "log.env"
     env.write_text("HOST=http://h\nMODEL=m\nREASONING_MODE=on\n"
