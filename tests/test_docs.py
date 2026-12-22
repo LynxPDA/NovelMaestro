@@ -120,7 +120,8 @@ SETTINGS_API = ["Setting", "Block", "Group", "GROUPS", "SETTINGS", "BY_KEY",
                 "form_fields", "defaults", "stage_values", "llm_settings",
                 "llm_values", "llm_form", "with_llm", "applies",
                 "applicable_form", "env_key", "env_file",
-                "is_on", "sanitize", "file_values", "layered_values", "effective",
+                "is_on", "normalize_value", "sanitize", "file_values",
+                "layered_values", "effective",
                 "display_value", "block_payload", "write_values",
                 "groups_payload", "profile_defaults"]
 # Зеркало API core/update.py (способ установки и обновление программы)
@@ -343,6 +344,8 @@ def _load_script_module(rel: str):
     import importlib.util
     spec = importlib.util.spec_from_file_location(
         "prompt_tpl_" + Path(rel).stem, ROOT / rel)
+    if spec is None or spec.loader is None:
+        raise ImportError(rel)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod

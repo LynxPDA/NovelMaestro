@@ -2410,6 +2410,36 @@ def _retry_wait(attempt: int, resp=None) -> float:
     return base + random.random()
 
 
+def _error_body_text(resp, limit: int = 2048) -> str:
+    """Текст тела ошибочного ответа (для распознавания «max_tokens не поддержан»)."""
+    parts = []
+    try:
+        for line in resp.iter_lines():
+            raw = line.encode("utf-8") if isinstance(line, str) else line
+            parts.append(raw)
+            if sum(map(len, parts)) >= limit:
+                break
+    except Exception:  # noqa: BLE001 — чтение ошибки не должно ломать разбор
+        return ""
+    return b"\n".join(parts)[:limit].decode("utf-8", "replace")
+
+
+def _switch_max_tokens(payload: dict, resp) -> bool:
+    """400 «max_tokens не поддерживается» → заменить на max_completion_tokens.
+
+    Официальный OpenAI объявил max_tokens устаревшим и отвергает его у
+    reasoning-моделей, а llama.cpp/Ollama/DashScope знают только max_tokens.
+    Поэтому имя поля меняется только по явному ответу сервера.
+    """
+    if "max_tokens" not in payload:
+        return False
+    body = _error_body_text(resp).lower()
+    if "max_tokens" not in body or "max_completion_tokens" not in body:
+        return False
+    payload["max_completion_tokens"] = payload.pop("max_tokens")
+    return True
+
+
 def stream_chat_completion(
     base_url, model, messages, api_key="",
     max_retries=3, timeout=300, stream_timeout=900,
@@ -2449,7 +2479,10 @@ def stream_chat_completion(
         payload["temperature"] = temperature
 
     last_err = "Unknown"
-    for attempt in range(max(1, max_retries)):
+    attempts = max(1, max_retries)
+    attempt = 0
+    switched_max_tokens = False
+    while attempt < attempts:
         try:
             with _Heartbeat(logger, label,
                             _heartbeat_interval(stream_timeout,
@@ -2458,12 +2491,21 @@ def stream_chat_completion(
                                 connect_timeout=timeout,
                                 read_timeout=stream_timeout) as resp:
                 if resp.status_code != 200:
+                    # OpenAI-совместимые reasoning-модели отвечают 400 на
+                    # устаревший max_tokens; повторяем один раз с новым именем
+                    # поля, не расходуя попытку повтора
+                    if (resp.status_code == 400 and not switched_max_tokens
+                            and _switch_max_tokens(payload, resp)):
+                        switched_max_tokens = True
+                        attempts += 1
+                        continue
                     last_err = f"HTTP {resp.status_code}"
                     # Ретраим ТОЛЬКО 408/425/429/5xx;
                     # 400/401/403/404 — сразу наружу (ключ/запрос битые)
                     if resp.status_code not in _RETRYABLE_STATUS:
                         break
                     time.sleep(_retry_wait(attempt, resp))
+                    attempt += 1
                     continue
                 # done — пришло [DONE]; frs — последний finish_reason основной
                 # выборки; broken — почему потоку нельзя доверять (обрыв)
@@ -2528,6 +2570,7 @@ def stream_chat_completion(
         except Exception as e:  # noqa: BLE001
             last_err = str(e)
         time.sleep(_retry_wait(attempt))
+        attempt += 1
     if logger:
         logger.error(f"❌ {label} {max_retries} попыток: {last_err}")
     return None, last_err
@@ -3012,13 +3055,16 @@ def _rf_openai(mode: str, effort: str, budget: int,
 
 def _rf_anthropic(mode: str, effort: str, budget: int,
                   budget_message: str = "") -> dict:
+    """Anthropic: с бюджетом — extended thinking (enabled + budget_tokens,
+    старые модели), без бюджета — adaptive (новые модели; enabled без
+    budget_tokens API отвергает, а Claude 4.7+ не поддерживает enabled)."""
     if mode == "default":
         return {}
-    thinking: dict = {
-        "type": "enabled" if mode == "on" else "disabled"}
-    if mode == "on" and budget > 0:
-        thinking["budget_tokens"] = budget
-    return {"thinking": thinking}
+    if mode == "off":
+        return {"thinking": {"type": "disabled"}}
+    if budget > 0:
+        return {"thinking": {"type": "enabled", "budget_tokens": budget}}
+    return {"thinking": {"type": "adaptive"}}
 
 
 def _rf_qwen(mode: str, effort: str, budget: int,
@@ -3030,31 +3076,45 @@ def _rf_qwen(mode: str, effort: str, budget: int,
     return {"chat_template_kwargs": {"thinking": on, "enable_thinking": on}}
 
 
+#: Бюджет размышлений, который подставляется, если режим «включены» без
+#: бюджета: DashScope без thinking_budget считает его нулевым и отвечает 400.
+_DEFAULT_THINKING_BUDGET = 8192
+
+
 def _rf_dashscope(mode: str, effort: str, budget: int,
                   budget_message: str = "") -> dict:
+    """DashScope: при enable_thinking=true обязателен положительный
+    thinking_budget — иначе шлюз отклоняет запрос."""
     if mode == "default":
         return {}
-    body: dict = {"enable_thinking": mode == "on"}
-    if mode == "on" and budget > 0:
-        body["thinking_budget"] = budget
-    return body
+    if mode != "on":
+        return {"enable_thinking": False}
+    return {"enable_thinking": True,
+            "thinking_budget": budget if budget > 0 else _DEFAULT_THINKING_BUDGET}
 
 
 def _rf_ollama(mode: str, effort: str, budget: int,
                budget_message: str = "") -> dict:
-    return {} if mode == "default" else {"think": mode == "on"}
+    """Ollama /v1/chat/completions: нативный think не читается, работает
+    reasoning_effort (как у openai; none выключает рассуждения)."""
+    return _rf_openai(mode, effort, budget, budget_message)
 
 
 def _rf_openrouter(mode: str, effort: str, budget: int,
                    budget_message: str = "") -> dict:
     """OpenRouter: только ОДНО из reasoning.effort и reasoning.max_tokens —
-    роутеры отвечают «Only one of ... can be specified»."""
+    роутеры отвечают «Only one of ... can be specified»; при выключенных
+    рассуждениях уровень не отправляется."""
     if mode == "default":
-        return {}
-    reasoning: dict = {"enabled": mode == "on"}
+        return {"reasoning": {"effort": effort}} if effort else {}
+    if mode == "off":
+        return {"reasoning": {"enabled": False}}
+    if effort == "none":
+        return {"reasoning": {"effort": "none"}}
+    reasoning: dict = {"enabled": True}
     if effort:
         reasoning["effort"] = effort
-    elif mode == "on" and budget > 0:
+    elif budget > 0:
         reasoning["max_tokens"] = budget
     return {"reasoning": reasoning}
 
@@ -3092,7 +3152,7 @@ _BASE_REASONING_PROFILES: dict = {
     "anthropic": ("Anthropic (thinking.budget_tokens)", _rf_anthropic),
     "qwen": ("Qwen3/DeepSeek (chat_template_kwargs)", _rf_qwen),
     "dashscope": ("DashScope (enable_thinking)", _rf_dashscope),
-    "ollama": ("Ollama (think)", _rf_ollama),
+    "ollama": ("Ollama (reasoning_effort)", _rf_ollama),
     "openrouter": ("OpenRouter (reasoning.effort)", _rf_openrouter),
     "llamacpp": ("llama.cpp (reasoning_effort + бюджет)", _rf_llamacpp),
 }

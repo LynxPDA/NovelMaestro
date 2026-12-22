@@ -1607,6 +1607,48 @@ def test_stream_http_500_retries_then_fails(monkeypatch):
     assert text is None and err == "HTTP 503" and calls["n"] == 3
 
 
+def test_stream_max_tokens_falls_back_to_max_completion(monkeypatch):
+    """OpenAI reasoning-модели отвергают max_tokens → один повтор с новым
+    полем, без траты попытки повтора (даже при max_retries=1)."""
+    calls = []
+
+    def fake_open_stream(url, *, headers=None, payload=None,
+                         connect_timeout=None, read_timeout=None):
+        calls.append(dict(payload or {}))
+        if len(calls) == 1:
+            body = (b'{"error":{"message":"Unsupported parameter: \'max_tokens\' '
+                    b'is not supported with this model. Use \'max_completion_tokens\' instead."}}')
+            return _FakeResp([body], status=400)
+        return _FakeResp(_sse(["готово"]))
+
+    monkeypatch.setattr(C, "open_stream", fake_open_stream)
+    text, err = C.stream_chat_completion(
+        "https://api.openai.com/v1", "gpt-5", [], max_tokens=1024,
+        max_retries=1)
+    assert err == "" and text == "готово"
+    assert len(calls) == 2
+    assert calls[0]["max_tokens"] == 1024
+    assert "max_completion_tokens" in calls[1]
+    assert calls[1]["max_completion_tokens"] == 1024
+    assert "max_tokens" not in calls[1]
+
+
+def test_stream_other_400_does_not_switch_max_tokens(monkeypatch):
+    """Обычный 400 не повторяется и поле запроса не меняет."""
+    calls = []
+
+    def fake_open_stream(url, *, headers=None, payload=None,
+                         connect_timeout=None, read_timeout=None):
+        calls.append(dict(payload or {}))
+        return _FakeResp([b'{"error":{"message":"bad model"}}'], status=400)
+
+    monkeypatch.setattr(C, "open_stream", fake_open_stream)
+    text, err = C.stream_chat_completion("http://h/v1", "m", [],
+                                         max_retries=3)
+    assert text is None and err == "HTTP 400" and len(calls) == 1
+    assert "max_tokens" in calls[0] and "max_completion_tokens" not in calls[0]
+
+
 def test_stream_service_lines_ignored(monkeypatch):
     """Комментарии, служебные поля, пустые строки и usage-чанк — не данные и не ошибки."""
     lines = [
@@ -1994,25 +2036,43 @@ def test_find_fragment_owner_ambiguous_and_short(tmp_path):
     ("openai", "default", "medium", 0, {"reasoning_effort": "medium"}),
     ("openai", "off", "", 0, {"reasoning_effort": "none"}),
     ("openai", "on", "high", 0, {"reasoning_effort": "high"}),
-    # anthropic: budget_tokens только при включённых рассуждениях
+    # anthropic: с бюджетом — enabled, без бюджета — adaptive (enabled без
+    # budget_tokens API отвергает, а Claude 4.7+ не поддерживает enabled)
     ("anthropic", "default", "", 0, {}),
     ("anthropic", "on", "", 2048,
      {"thinking": {"type": "enabled", "budget_tokens": 2048}}),
-    ("anthropic", "on", "", 0, {"thinking": {"type": "enabled"}}),
+    ("anthropic", "on", "", 0, {"thinking": {"type": "adaptive"}}),
     ("anthropic", "off", "", 2048, {"thinking": {"type": "disabled"}}),
     # qwen: ключ живёт в шаблоне чата
     ("qwen", "on", "high", 0,
      {"chat_template_kwargs": {"thinking": True, "enable_thinking": True}}),
     ("qwen", "off", "", 0,
      {"chat_template_kwargs": {"thinking": False, "enable_thinking": False}}),
+    # dashscope: без бюджета шлюз считает его нулевым и отвечает 400
     ("dashscope", "on", "", 4096,
      {"enable_thinking": True, "thinking_budget": 4096}),
-    ("ollama", "off", "", 0, {"think": False}),
-    # openrouter: только ОДНО из effort и max_tokens
+    ("dashscope", "on", "", 0,
+     {"enable_thinking": True, "thinking_budget": 8192}),
+    ("dashscope", "off", "", 0, {"enable_thinking": False}),
+    # ollama /v1/chat/completions: reasoning_effort (think там не читается)
+    ("ollama", "off", "high", 0, {"reasoning_effort": "none"}),
+    ("ollama", "on", "", 0, {"reasoning_effort": "low"}),
+    ("ollama", "on", "high", 0, {"reasoning_effort": "high"}),
+    ("ollama", "default", "", 0, {}),
+    ("ollama", "default", "medium", 0, {"reasoning_effort": "medium"}),
+    # openrouter: только ОДНО из effort и max_tokens; off не шлёт уровень
+    ("openrouter", "default", "", 0, {}),
+    ("openrouter", "default", "medium", 0,
+     {"reasoning": {"effort": "medium"}}),
     ("openrouter", "on", "low", 2048,
      {"reasoning": {"enabled": True, "effort": "low"}}),
     ("openrouter", "on", "", 2048,
      {"reasoning": {"enabled": True, "max_tokens": 2048}}),
+    ("openrouter", "on", "", 0, {"reasoning": {"enabled": True}}),
+    ("openrouter", "on", "none", 2048,
+     {"reasoning": {"effort": "none"}}),
+    ("openrouter", "off", "high", 2048,
+     {"reasoning": {"enabled": False}}),
 ])
 def test_reasoning_fields_matrix(profile, mode, effort, budget, expect):
     assert C.reasoning_fields(mode, profile, effort, budget) == expect
@@ -2060,7 +2120,7 @@ def test_reasoning_fields_all_sends_every_key():
     fields = C.reasoning_fields("on", "all", "low", 2048, "Хватит.")
     assert set(fields) == {
         "reasoning_effort", "thinking", "chat_template_kwargs",
-        "enable_thinking", "thinking_budget", "think", "reasoning",
+        "enable_thinking", "thinking_budget", "reasoning",
         "reasoning_budget_tokens", "reasoning_budget_message"}
     assert fields["reasoning_effort"] == "low"
     assert fields["reasoning_budget_tokens"] == 2048
@@ -2258,9 +2318,9 @@ def test_reasoning_fields_bad_budget_is_zero(bad):
     Значения мусорные намеренно: budget объявлен object, приводит его
     _as_budget — и не имеет права ронять стадию."""
     fields = C.reasoning_fields("on", "anthropic", "", bad)
-    assert fields == {"thinking": {"type": "enabled"}}
+    assert fields == {"thinking": {"type": "adaptive"}}
     fields = C.reasoning_fields("on", "dashscope", "", bad)
-    assert fields == {"enable_thinking": True}
+    assert fields == {"enable_thinking": True, "thinking_budget": 8192}
 
 
 # ══════════════════════════════════════════════════════════════════════

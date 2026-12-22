@@ -590,6 +590,29 @@ def test_settings_put_hash_value_quoted(srv, tmp_path, monkeypatch):
         "MODEL"] == "a # b"
 
 
+def test_settings_put_json_with_hash_roundtrip(srv, tmp_path, monkeypatch):
+    """JSON с «#», кавычками и слэшами переживает страницу «Настройки» и в
+    общем .env, и в профиле LLM — без двойного экранирования и потери поля."""
+    raw = r'{"a": "x # y", "c": "say \"hi\"", "b": "C:\\tmp"}'
+    _srv, port, root = _settings_srv(srv, tmp_path, monkeypatch)
+    r = _request(port, "PUT", "/api/settings",
+                 {"values": {"LLM_EXTRA_BODY_JSON": raw}})
+    assert r["ok"], r
+    env = core_common.parse_dotenv(str(tmp_path / "repo" / ".env"))
+    assert env["LLM_EXTRA_BODY_JSON"] == raw
+    f = _settings_fields(_request(port, "GET", "/api/settings"))
+    assert f["llm_extra_body_json"]["value"] == raw
+    # профиль хранит значение без .env-кавычек
+    p = _request(port, "POST", "/api/settings/profiles",
+                 {"action": "create", "name": "JSON"})
+    pid = p["created"]
+    r = _request(port, "PUT", "/api/settings",
+                 {"profile": pid, "values": {"LLM_EXTRA_BODY_JSON": raw}})
+    assert r["ok"], r
+    prof = next(x for x in r["profiles"] if x["id"] == pid)
+    assert prof["values"]["LLM_EXTRA_BODY_JSON"] == raw
+
+
 def test_settings_put_textarea_newlines_are_literal(srv, tmp_path, monkeypatch):
     """Переносы textarea-поля — литералом «\\n»: один ключ = одна строка,
     обратно разворачиваются в настоящие переносы."""

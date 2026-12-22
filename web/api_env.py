@@ -171,7 +171,8 @@ def _settings_check(ctx: dict) -> dict:
     merged = core_settings.layered_values(profile)
     for key, value in _clean_values(body.get("values")).items():
         if key not in wins:
-            merged[key] = core_settings.sanitize(core_settings.BY_KEY[key], value)
+            merged[key] = core_settings.normalize_value(
+                core_settings.BY_KEY[key], value)
     host = str(merged.get("HOST") or "").strip()
     if not host:
         raise ApiError(400, "Сервер не задан: заполните «Сервер LLM»")

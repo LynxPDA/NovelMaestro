@@ -239,7 +239,7 @@ GROUPS: tuple = (
             _s("STREAM_TIMEOUT", "Таймаут стрима, СЕК", "number", "300", min=0, help="пауза между строками SSE"),
             _s("MAX_RETRIES", "Попыток запроса к LLM", "number", "3", min=0,
                help="всего попыток, включая первую (0 и 1 — без повторов); повтор — на 408/425/429/5xx, обрыв потока, таймаут и пустой ответ; прочие 4xx (400/401/403/404) — сразу ошибка"),
-            _s("MAX_TOKENS", "Предел ответа, ТОКЕНЫ", "number", "65536", min=1, help="max_tokens в payload (не расчёт)"),
+            _s("MAX_TOKENS", "Предел ответа, ТОКЕНЫ", "number", "65536", min=1, help="max_tokens в payload (не расчёт); если OpenAI-сервер отвечает 400, что max_tokens не поддерживается, запрос сам повторяется с max_completion_tokens"),
         ),
         _block("llm_run", "Температура и параллельность",
             _s("TEMPERATURE", "Температура (пусто = сервер)", "text", ""),
@@ -249,13 +249,13 @@ GROUPS: tuple = (
             _s("REASONING_MODE", "Рассуждения", "select", "on", options=("default", "on", "off"), labels={'default': "— (решение сервера)", 'on': "включены", 'off': "выключены"},
                 help="для openai-профиля рассуждения включаются только ключом: «включены» без уровня отправляет reasoning_effort=low (без ключа гибридные модели считают, что рассуждений нет); «выключены» = reasoning_effort=none"),
             _s("THINKING_PROFILE", "Профиль API", "select", "all", options=("openai", "anthropic", "qwen", "dashscope", "ollama", "openrouter", "llamacpp", "all"),
-                labels={'openai': "OpenAI-совместимый (reasoning_effort)", 'anthropic': "Anthropic (thinking.budget_tokens)", 'qwen': "Qwen3/DeepSeek (chat_template_kwargs)", 'dashscope': "DashScope (enable_thinking)", 'ollama': "Ollama (think)", 'openrouter': "OpenRouter (reasoning.effort)", 'llamacpp': "llama.cpp (reasoning_effort + бюджет)", 'all': "Все ключи сразу (строгие серверы отвечают 400)"},
+                labels={'openai': "OpenAI-совместимый (reasoning_effort)", 'anthropic': "Anthropic (thinking: бюджет/adaptive)", 'qwen': "Qwen3/DeepSeek (chat_template_kwargs)", 'dashscope': "DashScope (enable_thinking + бюджет)", 'ollama': "Ollama (reasoning_effort)", 'openrouter': "OpenRouter (reasoning.effort)", 'llamacpp': "llama.cpp (reasoning_effort + бюджет)", 'all': "Все ключи сразу (строгие серверы отвечают 400)"},
                 help="как именно передавать рассуждения: каждый профиль отправляет только свои ключи (незнакомый ключ строгий сервер считает ошибкой запроса); llama.cpp получает reasoning_effort, жёсткий бюджет и текст завершения (поля ниже); «все ключи сразу» — только для серверов, которые молча игнорируют чужие"),
             _s("REASONING_EFFORT", "Уровень рассуждения", "select", "high", options=("", "none", "minimal", "low", "medium", "high", "xhigh", "max"),
                 labels={'': "— (не отправлять, дефолт сервера)", 'none': "none — выключено", 'minimal': "minimal", 'low': "low", 'medium': "medium", 'high': "high", 'xhigh': "xhigh", 'max': "max"},
-                help="пусто — не передаётся (кроме режима «включены» у openai-профиля); понимают openai, openrouter, llama.cpp и «все ключи сразу»; llama.cpp передаёт уровень в шаблон чата, а шаблоны без уровней (Gemma 4) его игнорируют — жёсткий предел задаёт «Бюджет рассуждения»"),
+                help="пусто — не передаётся (кроме режима «включены» у openai и ollama); понимают openai, ollama, openrouter, llama.cpp и «все ключи сразу»; llama.cpp передаёт уровень в шаблон чата, а шаблоны без уровней (Gemma 4) его игнорируют — жёсткий предел задаёт «Бюджет рассуждения»"),
             _s("THINKING_BUDGET", "Бюджет рассуждения, ТОКЕНЫ", "number", 0,
-                help="0 — не отправлять; понимают anthropic (thinking.budget_tokens), dashscope (thinking_budget) и llama.cpp (reasoning_budget_tokens — жёсткий предел размышлений: по исчерпании сервер принудительно закрывает блок размышлений; у шаблонов без уровней вроде Gemma 4 только он и ограничивает рассуждения)"),
+                help="0 — не отправлять; понимают anthropic (thinking.budget_tokens; без бюджета при «включены» шлётся adaptive), dashscope (thinking_budget; без бюджета при «включены» подставляется 8192 — иначе шлюз считает его нулевым и отвечает 400) и llama.cpp (reasoning_budget_tokens — жёсткий предел размышлений: по исчерпании сервер принудительно закрывает блок размышлений; у шаблонов без уровней вроде Gemma 4 только он и ограничивает рассуждения)"),
             _s("THINKING_BUDGET_MESSAGE", "Текст завершения рассуждений", "text", "",
                 help="llama.cpp (reasoning_budget_message): сообщение, которое сервер вставляет перед закрывающим тегом размышлений, когда бюджет исчерпан; пусто — не отправлять; работает при включённых рассуждениях, например: «Хватит размышлять, переходи к ответу»"),
             _s("LLM_EXTRA_BODY_JSON", "Свои поля тела (JSON)", "text", "",
@@ -853,21 +853,36 @@ def env_file() -> str | None:
     return system_env_file()
 
 
-def sanitize(setting: Setting, value) -> str:
-    """Значение одной строкой .env: strip; у textarea переносы — литералом.
+def normalize_value(setting: Setting, value) -> str:
+    """Значение настройки одной строкой: strip; bool → «1»/«0»; у textarea
+    переносы — литералом «\\n», у прочих — пробелом.
 
-    Решётку вне кавычек парсер считает комментарием, поэтому значение с «#»
-    оборачивается в кавычки — иначе из формы вырос бы новый ключ.
+    Это значение слоёв и профилей (без экранирования .env): им можно отдавать
+    в JSON профилей, в проверку сервера и в эффективный конфиг.
     """
     if isinstance(value, bool):
         return "1" if value else "0"
     s = "" if value is None else str(value).strip()
+    s = s.replace(chr(13) + NL, NL).replace(chr(13), NL)
     if setting.type == "textarea":
         s = s.replace(NL, NL_LIT)
-    s = s.replace(NL, " ").replace(chr(13), " ")
-    quoted = len(s) >= 2 and s[0] == s[-1] and s[0] in "'\""
-    if "#" in s and not quoted:
-        s = '"' + s.replace('"', '\"') + '"'
+    else:
+        s = s.replace(NL, " ")
+    return s
+
+
+def sanitize(setting: Setting, value) -> str:
+    """Значение одной строкой .env: normalize_value + безопасные кавычки.
+
+    Решётка вне кавычек и значение, начинающееся с кавычки, ломают разбор
+    .env, поэтому такие значения пишутся в двойных кавычках с экранированием
+    обратных слэшей и кавычек (python-dotenv снимает их при чтении).
+    """
+    s = normalize_value(setting, value)
+    need_quote = "#" in s or s[:1] in ("'", '"')
+    if need_quote:
+        s = s.replace("\\", "\\\\").replace('"', '\\"')
+        s = f'"{s}"'
     return s
 
 
@@ -939,7 +954,7 @@ def write_values(values: dict) -> list:
             continue
         v = sanitize(s, values.get(s.key, ""))
         if v:
-            lines.append(f"{s.key}={sanitize(s, v)}")
+            lines.append(f"{s.key}={v}")
             stored.append(s.key)
     if stored:
         atomic_write(str(path), "\n".join(lines) + "\n")
@@ -1126,8 +1141,10 @@ def profile_display(profile_id: str) -> dict:
         val = str(raw.get(s.key, ""))
         if builtin:
             out[s.key] = display_value(s)
+        elif s.secret:
+            out[s.key] = mask_secret(val)
         else:
-            out[s.key] = mask_secret(val) if s.secret else val
+            out[s.key] = _coerce(s, val) if val else ""
     return out
 
 
@@ -1145,7 +1162,7 @@ def profile_defaults(base_id: str = "") -> dict:
     raw = profile_values(base_id)
     if builtin:
         layered = layered_values()
-        return {s.key: sanitize(s, layered.get(s.key, "") or s.default)
+        return {s.key: normalize_value(s, layered.get(s.key, "") or s.default)
                 for s in llm_settings()
                 if str(layered.get(s.key, "") or s.default).strip()}
     general = profile_defaults()
@@ -1242,7 +1259,7 @@ def _profile_clean(values: dict | None, old: dict | None = None) -> dict:
             if s.key in old:
                 out[s.key] = old[s.key]
             continue
-        val = sanitize(s, got.get(s.key, ""))
+        val = normalize_value(s, got.get(s.key, ""))
         if not val or is_mask(val):
             if s.secret and s.key in old:
                 out[s.key] = old[s.key]

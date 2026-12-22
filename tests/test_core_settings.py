@@ -657,6 +657,45 @@ def test_sanitize(global_env, field, value, want):
     assert S.sanitize(S.BY_KEY[field], value) == want
 
 
+def test_env_roundtrip_special_values(global_env, monkeypatch):
+    """JSON с «#», кавычками и обратными слэшами и текст с кавычками
+    переживают запись в .env и чтение обратно без потери символов."""
+    raw = r'{"a": "x # y", "b": "C:\\tmp", "c": "say \"hi\""}'
+    text = 'it\'s # "ok"'
+    S.write_values({"LLM_EXTRA_BODY_JSON": raw,
+                    "THINKING_BUDGET_MESSAGE": text})
+    monkeypatch.delenv("LLM_EXTRA_BODY_JSON", raising=False)
+    monkeypatch.delenv("THINKING_BUDGET_MESSAGE", raising=False)
+    assert S.effective("LLM_EXTRA_BODY_JSON") == raw
+    assert S.effective("THINKING_BUDGET_MESSAGE") == text
+
+
+def test_profile_values_keep_special_chars(global_env, monkeypatch):
+    """Профиль хранит значение как есть, а не в .env-кавычках: иначе JSON с
+    «#» при чтении профиля получал бы лишние кавычки и не разбирался."""
+    raw = r'{"a": "x # y", "c": "say \"hi\""}'
+    text = 'it\'s # ok'
+    S.write_values({"LLM_EXTRA_BODY_JSON": raw})
+    prof = S.profile_create("JSON", {"LLM_EXTRA_BODY_JSON": raw,
+                                     "THINKING_BUDGET_MESSAGE": text})
+    assert prof["values"]["LLM_EXTRA_BODY_JSON"] == raw
+    assert prof["values"]["THINKING_BUDGET_MESSAGE"] == text
+    assert S.profile_values(prof["id"])["LLM_EXTRA_BODY_JSON"] == raw
+    # копия профиля/новый профиль из General тоже не оборачивает значение
+    copy = S.profile_create("Копия", base_id=prof["id"])
+    assert copy["values"]["LLM_EXTRA_BODY_JSON"] == raw
+    monkeypatch.delenv("LLM_EXTRA_BODY_JSON", raising=False)
+    assert S.layered_values(prof["id"])["LLM_EXTRA_BODY_JSON"] == raw
+    # числовое поле профиля форме тоже отдаётся числом, как у General
+    S.profile_save_values(prof["id"], {"MAX_TOKENS": "512"})
+    assert S.profile_display(prof["id"])["MAX_TOKENS"] == 512
+
+
+def test_sanitize_escapes_hash_value(global_env):
+    s = S.BY_KEY["LLM_EXTRA_BODY_JSON"]
+    assert S.sanitize(s, '{"a": "x # y"}') == '"{\\"a\\": \\"x # y\\"}"'
+
+
 def test_write_skips_noenv_keeps_zero(global_env):
     S.write_values({"WIKI_TOC": True, "WIKI_TOC_LINKS": "",
                     "WIKI_TYPES": ["person"]})
