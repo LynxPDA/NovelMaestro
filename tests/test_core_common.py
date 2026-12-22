@@ -2018,11 +2018,11 @@ def test_reasoning_fields_matrix(profile, mode, effort, budget, expect):
     assert C.reasoning_fields(mode, profile, effort, budget) == expect
 
 
-def test_reasoning_fields_llamacpp_budget_and_message():
-    """llama.cpp: жёсткий бюджет в токенах и текст завершения; уровень
-    рассуждения этот профиль не шлёт (шаблоны отвечают 400 на чужой уровень)."""
-    assert C.reasoning_fields("on", "llamacpp", "high", 2048) == {
-        "reasoning_budget_tokens": 2048}
+def test_reasoning_fields_llamacpp_effort_budget_and_message():
+    """llama.cpp: reasoning_effort уходит top-level (как у openai), плюс
+    жёсткий бюджет и текст завершения; пустой уровень не отправляется."""
+    assert C.reasoning_fields("on", "llamacpp", "low", 2048) == {
+        "reasoning_effort": "low", "reasoning_budget_tokens": 2048}
     assert C.reasoning_fields("on", "llamacpp", "", 2048,
                               "Хватит размышлять.") == {
         "reasoning_budget_tokens": 2048,
@@ -2032,9 +2032,15 @@ def test_reasoning_fields_llamacpp_budget_and_message():
                               "  Хватит.  ") == {
         "reasoning_budget_message": "Хватит."}
     assert C.reasoning_fields("on", "llamacpp", "", 0, "") == {}
+    # явный уровень в режиме решения сервера тоже уходит
+    assert C.reasoning_fields("default", "llamacpp", "low", 2048,
+                              "Хватит.") == {"reasoning_effort": "low"}
     assert C.reasoning_fields("default", "llamacpp", "", 2048,
                               "Хватит.") == {}
-    assert C.reasoning_fields("off", "llamacpp", "", 2048,
+    # none выключает и не шлёт бюджет
+    assert C.reasoning_fields("on", "llamacpp", "none", 2048,
+                              "Хватит.") == {"reasoning_effort": "none"}
+    assert C.reasoning_fields("off", "llamacpp", "low", 2048,
                               "Хватит.") == {"reasoning_effort": "none"}
 
 
@@ -2051,11 +2057,14 @@ def test_reasoning_fields_unknown_mode_is_default():
 
 def test_reasoning_fields_all_sends_every_key():
     """«all» — отдельный осознанный режим: ключи всех профилей разом."""
-    assert set(C.reasoning_fields("on", "all", "high", 2048,
-                                  "Хватит.")) == {
+    fields = C.reasoning_fields("on", "all", "low", 2048, "Хватит.")
+    assert set(fields) == {
         "reasoning_effort", "thinking", "chat_template_kwargs",
         "enable_thinking", "thinking_budget", "think", "reasoning",
         "reasoning_budget_tokens", "reasoning_budget_message"}
+    assert fields["reasoning_effort"] == "low"
+    assert fields["reasoning_budget_tokens"] == 2048
+    assert fields["reasoning_budget_message"] == "Хватит."
 
 
 def test_reasoning_settings_env_over_file(monkeypatch):

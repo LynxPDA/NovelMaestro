@@ -3061,14 +3061,22 @@ def _rf_openrouter(mode: str, effort: str, budget: int,
 
 def _rf_llamacpp(mode: str, effort: str, budget: int,
                  budget_message: str = "") -> dict:
-    """llama.cpp server: жёсткий бюджет размышлений в токенах и текст
+    """llama.cpp server: reasoning_effort (уровень для chat template,
+    none — выключить), жёсткий бюджет размышлений в токенах и текст
     завершения перед закрывающим тегом (reasoning_budget_tokens /
-    reasoning_budget_message); выключение — reasoning_effort=none."""
-    if mode == "default":
-        return {}
+    reasoning_budget_message).
+
+    Уровень уходит, только если выбран явно: шаблон, который его понимает,
+    ограничит размышления, а шаблон без уровней (Gemma 4) его игнорирует —
+    жёсткий предел там задаёт только бюджет. Пустой уровень не отправляется,
+    «включены» без уровня тоже (у llama.cpp сервер сам включает рассуждения)."""
     if mode == "off":
         return {"reasoning_effort": "none"}
     body: dict = {}
+    if effort:
+        body["reasoning_effort"] = effort
+    if mode == "default" or effort == "none":
+        return body
     if budget > 0:
         body["reasoning_budget_tokens"] = budget
     if budget_message:
@@ -3086,7 +3094,7 @@ _BASE_REASONING_PROFILES: dict = {
     "dashscope": ("DashScope (enable_thinking)", _rf_dashscope),
     "ollama": ("Ollama (think)", _rf_ollama),
     "openrouter": ("OpenRouter (reasoning.effort)", _rf_openrouter),
-    "llamacpp": ("llama.cpp (reasoning_budget_tokens)", _rf_llamacpp),
+    "llamacpp": ("llama.cpp (reasoning_effort + бюджет)", _rf_llamacpp),
 }
 
 

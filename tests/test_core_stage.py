@@ -531,14 +531,15 @@ def test_profile_reasoning_extra_body_wins(recorder, monkeypatch):
     assert recorder[0]["reasoning"] == {"reasoning_effort": "max", "top_k": 5}
 
 
-def test_profile_complete_sends_llamacpp_budget_and_message(recorder):
-    """Профиль llama.cpp шлёт жёсткий бюджет и текст завершения."""
+def test_profile_complete_sends_llamacpp_effort_budget_and_message(recorder):
+    """Профиль llama.cpp шлёт reasoning_effort, жёсткий бюджет и текст."""
     prof = st.LlmProfile(base_url="http://h:1/v1", model="m",
                          reasoning_mode="on", thinking_profile="llamacpp",
-                         reasoning_effort="high", thinking_budget=2048,
+                         reasoning_effort="low", thinking_budget=2048,
                          thinking_budget_message="Хватит размышлять.")
     prof.complete("п")
     assert recorder[0]["reasoning"] == {
+        "reasoning_effort": "low",
         "reasoning_budget_tokens": 2048,
         "reasoning_budget_message": "Хватит размышлять."}
 
@@ -617,13 +618,14 @@ def test_describe_profile_prints_real_keys(mode, profile, effort, budget,
     assert needle in " | ".join(st.describe_profile(prof))
 
 
-def test_describe_profile_prints_llamacpp_budget_and_message():
-    """В логе llama.cpp — реальные ключи бюджета и текста завершения."""
+def test_describe_profile_prints_llamacpp_effort_budget_and_message():
+    """В логе llama.cpp — реальные ключи уровня, бюджета и текста завершения."""
     prof = st.LlmProfile(base_url="http://h:1/v1", model="m",
                          reasoning_mode="on", thinking_profile="llamacpp",
-                         thinking_budget=2048,
+                         reasoning_effort="low", thinking_budget=2048,
                          thinking_budget_message="Хватит.")
     text = " | ".join(st.describe_profile(prof))
+    assert "reasoning_effort=low" in text
     assert "reasoning_budget_tokens=2048" in text
     assert "reasoning_budget_message=Хватит." in text
 
