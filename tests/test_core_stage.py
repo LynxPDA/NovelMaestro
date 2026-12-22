@@ -540,6 +540,7 @@ def test_profile_complete_sends_llamacpp_effort_budget_and_message(recorder):
     prof.complete("п")
     assert recorder[0]["reasoning"] == {
         "reasoning_effort": "low",
+        "reasoning_budget_enabled": True,
         "reasoning_budget_tokens": 2048,
         "reasoning_budget_message": "Хватит размышлять."}
 
@@ -555,6 +556,7 @@ def test_profile_reasoning_extra_body_overrides_llamacpp(recorder, monkeypatch):
                                    '{"reasoning_budget_tokens": 64}'})
     prof.complete("п")
     assert recorder[0]["reasoning"] == {
+        "reasoning_budget_enabled": True,
         "reasoning_budget_tokens": 64,
         "reasoning_budget_message": "Хватит."}
 
@@ -626,6 +628,7 @@ def test_describe_profile_prints_llamacpp_effort_budget_and_message():
                          thinking_budget_message="Хватит.")
     text = " | ".join(st.describe_profile(prof))
     assert "reasoning_effort=low" in text
+    assert "reasoning_budget_enabled=True" in text
     assert "reasoning_budget_tokens=2048" in text
     assert "reasoning_budget_message=Хватит." in text
 

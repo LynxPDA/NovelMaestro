@@ -2080,16 +2080,23 @@ def test_reasoning_fields_matrix(profile, mode, effort, budget, expect):
 
 def test_reasoning_fields_llamacpp_effort_budget_and_message():
     """llama.cpp: reasoning_effort уходит top-level (как у openai), плюс
-    жёсткий бюджет и текст завершения; пустой уровень не отправляется."""
+    жёсткий бюджет и текст завершения; пустой уровень не отправляется.
+    reasoning_budget_enabled — мастер-выключатель бюджета: без него
+    llama.cpp с --reasoning-budget-enable (по умолчанию выключен) молча
+    игнорирует reasoning_budget_tokens."""
     assert C.reasoning_fields("on", "llamacpp", "low", 2048) == {
-        "reasoning_effort": "low", "reasoning_budget_tokens": 2048}
+        "reasoning_effort": "low",
+        "reasoning_budget_enabled": True,
+        "reasoning_budget_tokens": 2048}
     assert C.reasoning_fields("on", "llamacpp", "", 2048,
                               "Хватит размышлять.") == {
+        "reasoning_budget_enabled": True,
         "reasoning_budget_tokens": 2048,
         "reasoning_budget_message": "Хватит размышлять."}
     # сообщение без бюджета — для сервера с --reasoning-budget
     assert C.reasoning_fields("on", "llamacpp", "", 0,
                               "  Хватит.  ") == {
+        "reasoning_budget_enabled": True,
         "reasoning_budget_message": "Хватит."}
     assert C.reasoning_fields("on", "llamacpp", "", 0, "") == {}
     # явный уровень в режиме решения сервера тоже уходит
@@ -2121,8 +2128,10 @@ def test_reasoning_fields_all_sends_every_key():
     assert set(fields) == {
         "reasoning_effort", "thinking", "chat_template_kwargs",
         "enable_thinking", "thinking_budget", "reasoning",
-        "reasoning_budget_tokens", "reasoning_budget_message"}
+        "reasoning_budget_enabled", "reasoning_budget_tokens",
+        "reasoning_budget_message"}
     assert fields["reasoning_effort"] == "low"
+    assert fields["reasoning_budget_enabled"] is True
     assert fields["reasoning_budget_tokens"] == 2048
     assert fields["reasoning_budget_message"] == "Хватит."
 
