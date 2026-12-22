@@ -19,24 +19,28 @@ core/stage.py — общий слой стадий конвейера: пара�
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
+import re
 import sys
+import threading
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from . import settings as cfg
-from .common import (EXTRA_BODY_ENV_KEY, REASONING_ENV_KEYS, REASONING_MODES,
-                     REASONING_PROFILES, determine_model, emit_progress,
-                     extra_body_fields, get_server_config, llm_messages,
-                     log_argv, preview_logger, preview_request_payload,
-                     print_env_help, prompt_check_result, provider_settings,
-                     reasoning_fields, reasoning_settings, server_base_url,
-                     setup_logging, stream_chat_completion,
-                     web_progress_enabled, write_preview_request,
-                     write_prompt_check)
+from .common import (EXTRA_BODY_ENV_KEY, PROBE_TIMEOUT, REASONING_ENV_KEYS,
+                     REASONING_MODES, REASONING_PROFILES, determine_model,
+                     emit_progress, extra_body_fields, get_server_config,
+                     llm_messages, log_argv, preview_logger,
+                     preview_request_payload, print_env_help,
+                     prompt_check_result, provider_settings, reasoning_fields,
+                     reasoning_settings, server_base_url, setup_logging,
+                     stream_chat_completion, web_progress_enabled,
+                     write_preview_request, write_prompt_check)
+from .transport import open_get
 
 # Значения по умолчанию — из реестра настроек (core/settings.py): одно и то же
 # число в двух местах расходится неизбежно, поэтому источник один. Меняя
@@ -156,6 +160,68 @@ def add_llm_args(parser: argparse.ArgumentParser, *,
 # ══════════════════════════════════════════════════════════════════════
 # ПРОФИЛЬ ЗАПРОСА
 # ══════════════════════════════════════════════════════════════════════
+#: Закрывающие теги блока размышлений, которые llama.cpp выбирает по
+#: chat_template модели (специализированные парсеры и auto-parser).
+#: reasoning_budget_message сервер вставляет ВМЕСТО закрывающего тега и сам
+#: его не добавляет, поэтому текст без тега оставляет модель в размышлениях.
+_LLAMACPP_END_TAGS: tuple[tuple[str, str], ...] = (
+    ("[/THINK]", "[THINK]"),              # Ministral / Magistral / Mistral
+    ("<channel|>", "<|channel>thought"),  # Gemma 4
+    ("<|end|>", "<|channel|>analysis"),   # GPT-OSS / Harmony
+    ("<|END_THINKING|>", ""),             # Cohere2MoE
+    ("<|close|>think<|sep|>", ""),        # Kimi K3
+    ("</mm:think>", ""),                  # MiniMax M3
+    ("</think>", ""),                      # DeepSeek / Qwen / LFM2 и др.
+)
+
+#: Текст уже содержит закрывающий тег размышлений — второй не нужен.
+_CLOSING_TAG_RE = re.compile(
+    r"</[^>\s]+>|\[/[^\]\s]+\]|<\|[^|]+\|>|<channel\|>")
+
+
+def _llamacpp_end_tag_from_template(template: str) -> str:
+    """Закрывающий тег размышлений, который использует шаблон llama.cpp."""
+    text = str(template or "")
+    for tag, marker in _LLAMACPP_END_TAGS:
+        if tag in text and (not marker or marker in text):
+            return tag
+    return ""
+
+
+def _llamacpp_props_url(base_url: str) -> str:
+    """`/props` живёт в корне сервера, а base_url оканчивается на `/v1`."""
+    base = str(base_url or "").rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3]
+    return f"{base}/props"
+
+
+def _fetch_llamacpp_end_tag(base_url: str, api_key: str = "") -> str:
+    """Спросить `/props` llama.cpp и вернуть его закрывающий тег размышлений.
+
+    Короткий GET без генерации; любая ошибка — пустая строка: подсказка
+    необязательна, стадия должна работать и с сервером без `/props`.
+    """
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    status, body = 0, b""
+    try:
+        with open_get(_llamacpp_props_url(base_url), headers=headers,
+                      timeout=PROBE_TIMEOUT) as resp:
+            status = resp.status_code
+            body = b"\n".join(resp.iter_lines())
+    except Exception:  # noqa: BLE001 — необязательная подсказка сервера
+        return ""
+    if status != 200:
+        return ""
+    try:
+        data = json.loads((body or b"{}").decode("utf-8", "replace"))
+    except ValueError:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    return _llamacpp_end_tag_from_template(str(data.get("chat_template") or ""))
+
+
 @dataclass(frozen=True)
 class LlmProfile:
     """Профиль LLM-запросов стадии: то, что раньше ехало через семь параметров.
@@ -189,6 +255,38 @@ class LlmProfile:
     heartbeat: float | None = None
     logger: logging.Logger | None = None
     env_data: dict = field(default_factory=dict, compare=False, repr=False)
+    # кэш закрывающего тега llama.cpp (словарь, а не поле: датакласс frozen)
+    _llamacpp_tag_cache: dict = field(default_factory=dict, init=False,
+                                      repr=False, compare=False)
+    _llamacpp_tag_lock: Any = field(default_factory=threading.Lock, init=False,
+                                    repr=False, compare=False)
+
+    def _llamacpp_budget_message(self, message: str) -> str:
+        """Дописать закрывающий тег размышлений, если его ещё нет.
+
+        llama.cpp вставляет reasoning_budget_message ВМЕСТО автоматического
+        закрывающего тега; без тега модель остаётся в блоке размышлений.
+        Тег берём из chat_template сервера (`GET /props`); если определить не
+        удалось — текст не отправляем, тогда сервер закроет блок сам.
+        """
+        if _CLOSING_TAG_RE.search(message):
+            return message
+        with self._llamacpp_tag_lock:
+            if "tag" not in self._llamacpp_tag_cache:
+                tag = _fetch_llamacpp_end_tag(self.base_url, self.api_key)
+                self._llamacpp_tag_cache["tag"] = tag
+                if self.logger is not None:
+                    if tag:
+                        self.logger.info(
+                            "Рассуждения: к тексту завершения добавлен "
+                            "закрывающий тег %s", tag)
+                    else:
+                        self.logger.warning(
+                            "Рассуждения: не удалось определить закрывающий "
+                            "тег размышлений по /props сервера — текст "
+                            "завершения не отправлен (бюджет работает и без него)")
+            tag = str(self._llamacpp_tag_cache.get("tag") or "")
+        return message + tag if tag else ""
 
     def complete(self, prompt: str, data: str = "", *, label: str = "",
                  max_retries: int | None = None) -> tuple[str | None, str | None]:
@@ -197,6 +295,22 @@ class LlmProfile:
         messages собирает llm_messages: промпт + данные (пустой system,
         разметка <system> внутри промпта). Возвращает (text | None, err).
         """
+        # рассуждения — одним dict: ключи профиля, затем свои поля тела
+        # (LLM_EXTRA_BODY_JSON перекрывает их — так и задумано)
+        reasoning = {**reasoning_fields(self.reasoning_mode,
+                                        self.thinking_profile,
+                                        self.reasoning_effort or "",
+                                        self.thinking_budget,
+                                        self.thinking_budget_message),
+                     **extra_body_fields(self.env_data, self.logger)}
+        if self.thinking_profile == "llamacpp":
+            message = reasoning.get("reasoning_budget_message")
+            if message:
+                fixed = self._llamacpp_budget_message(str(message))
+                if fixed:
+                    reasoning["reasoning_budget_message"] = fixed
+                else:
+                    reasoning.pop("reasoning_budget_message", None)
         return stream_chat_completion(
             self.base_url, self.model,
             llm_messages(prompt, data),
@@ -205,14 +319,7 @@ class LlmProfile:
             timeout=self.timeout,
             stream_timeout=self.stream_timeout,
             temperature=self.temperature,
-            # рассуждения — одним dict: ключи профиля, затем свои поля тела
-            # (LLM_EXTRA_BODY_JSON перекрывает их — так и задумано)
-            reasoning={**reasoning_fields(self.reasoning_mode,
-                                          self.thinking_profile,
-                                          self.reasoning_effort or "",
-                                          self.thinking_budget,
-                                          self.thinking_budget_message),
-                       **extra_body_fields(self.env_data, self.logger)},
+            reasoning=reasoning,
             provider=self.provider,
             max_tokens=self.max_tokens,
             logger=self.logger,

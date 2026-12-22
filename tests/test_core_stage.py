@@ -531,8 +531,12 @@ def test_profile_reasoning_extra_body_wins(recorder, monkeypatch):
     assert recorder[0]["reasoning"] == {"reasoning_effort": "max", "top_k": 5}
 
 
-def test_profile_complete_sends_llamacpp_effort_budget_and_message(recorder):
-    """Профиль llama.cpp шлёт reasoning_effort, жёсткий бюджет и текст."""
+def test_profile_complete_sends_llamacpp_effort_budget_and_message(recorder,
+                                                                  monkeypatch):
+    """Профиль llama.cpp шлёт reasoning_effort, жёсткий бюджет и текст;
+    закрывающий тег размышлений дописывается автоматически по /props."""
+    monkeypatch.setattr(st, "_fetch_llamacpp_end_tag",
+                        lambda *a, **k: "[/THINK]")
     prof = st.LlmProfile(base_url="http://h:1/v1", model="m",
                          reasoning_mode="on", thinking_profile="llamacpp",
                          reasoning_effort="low", thinking_budget=2048,
@@ -542,12 +546,14 @@ def test_profile_complete_sends_llamacpp_effort_budget_and_message(recorder):
         "reasoning_effort": "low",
         "reasoning_budget_enabled": True,
         "reasoning_budget_tokens": 2048,
-        "reasoning_budget_message": "Хватит размышлять."}
+        "reasoning_budget_message": "Хватит размышлять.[/THINK]"}
 
 
 def test_profile_reasoning_extra_body_overrides_llamacpp(recorder, monkeypatch):
     """Свои поля тела перекрывают и ключи llama.cpp-профиля."""
     monkeypatch.delenv("LLM_EXTRA_BODY_JSON", raising=False)
+    monkeypatch.setattr(st, "_fetch_llamacpp_end_tag",
+                        lambda *a, **k: "[/THINK]")
     prof = st.LlmProfile(base_url="http://h:1/v1", model="m",
                          reasoning_mode="on", thinking_profile="llamacpp",
                          thinking_budget=1024,
@@ -558,7 +564,146 @@ def test_profile_reasoning_extra_body_overrides_llamacpp(recorder, monkeypatch):
     assert recorder[0]["reasoning"] == {
         "reasoning_budget_enabled": True,
         "reasoning_budget_tokens": 64,
-        "reasoning_budget_message": "Хватит."}
+        "reasoning_budget_message": "Хватит.[/THINK]"}
+
+
+def test_llamacpp_end_tag_from_template():
+    """Закрывающий тег берётся из шаблона модели, а не угадывается один."""
+    assert st._llamacpp_end_tag_from_template(
+        "[SYSTEM_PROMPT]...[/SYSTEM_PROMPT][THINK]...[/THINK]") == "[/THINK]"
+    assert st._llamacpp_end_tag_from_template(
+        "<|channel>thought ... <channel|>") == "<channel|>"
+    assert st._llamacpp_end_tag_from_template(
+        "<|channel|>analysis<|message|>...<|end|>") == "<|end|>"
+    assert st._llamacpp_end_tag_from_template(
+        "<|START_THINKING|>...<|END_THINKING|>") == "<|END_THINKING|>"
+    assert st._llamacpp_end_tag_from_template(
+        "<think>...</think>") == "</think>"
+    assert st._llamacpp_end_tag_from_template("") == ""
+    assert st._llamacpp_end_tag_from_template("обычный шаблон") == ""
+
+
+def test_llamacpp_props_url_strips_v1():
+    assert st._llamacpp_props_url("http://h:1/v1") == "http://h:1/props"
+    assert st._llamacpp_props_url("http://h:1/v1/") == "http://h:1/props"
+    assert st._llamacpp_props_url("http://h:1") == "http://h:1/props"
+
+
+class _FakePropsResponse:
+    def __init__(self, status: int, body: bytes):
+        self.status_code = status
+        self.body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def iter_lines(self):
+        return iter([self.body])
+
+
+def test_fetch_llamacpp_end_tag_reads_props(monkeypatch):
+    """GET /props с ключом авторизации; ответ — chat_template сервера."""
+    seen: dict = {}
+
+    def fake_open_get(url, *, headers=None, timeout=0, **kw):
+        seen.update(url=url, headers=headers, timeout=timeout)
+        return _FakePropsResponse(
+            200, b'{"chat_template": "[THINK] x [/THINK]"}')
+
+    monkeypatch.setattr(st, "open_get", fake_open_get)
+    assert st._fetch_llamacpp_end_tag("http://h:1/v1", "k") == "[/THINK]"
+    assert seen["url"] == "http://h:1/props"
+    assert seen["headers"] == {"Authorization": "Bearer k"}
+
+
+def test_fetch_llamacpp_end_tag_errors_are_empty(monkeypatch):
+    """Ошибка /props — не падение стадии, просто без автодополнения."""
+    monkeypatch.setattr(st, "open_get",
+                        lambda *a, **k: _FakePropsResponse(404, b"{}"))
+    assert st._fetch_llamacpp_end_tag("http://h:1/v1") == ""
+    monkeypatch.setattr(st, "open_get",
+                        lambda *a, **k: _FakePropsResponse(200, b"not json"))
+    assert st._fetch_llamacpp_end_tag("http://h:1/v1") == ""
+
+
+def test_profile_complete_appends_llamacpp_tag_once(recorder, monkeypatch):
+    """Тег запрашивается один раз на профиль, даже при нескольких вызовах."""
+    calls: list = []
+
+    def fake_fetch(base_url, api_key=""):
+        calls.append((base_url, api_key))
+        return "[/THINK]"
+
+    monkeypatch.setattr(st, "_fetch_llamacpp_end_tag", fake_fetch)
+    prof = st.LlmProfile(base_url="http://h:1/v1", model="m", api_key="k",
+                         reasoning_mode="on", thinking_profile="llamacpp",
+                         thinking_budget=1024,
+                         thinking_budget_message="Хватит.")
+    prof.complete("п")
+    prof.complete("п")
+    assert calls == [("http://h:1/v1", "k")]
+    assert all(c["reasoning"]["reasoning_budget_message"]
+               == "Хватит.[/THINK]" for c in recorder)
+
+
+def test_profile_complete_existing_tag_not_duplicated(recorder, monkeypatch):
+    """Если тег уже дописан пользователем, /props не нужен."""
+    def boom(*a, **k):
+        raise AssertionError("/props не должен вызываться")
+
+    monkeypatch.setattr(st, "_fetch_llamacpp_end_tag", boom)
+    prof = st.LlmProfile(base_url="http://h:1/v1", model="m",
+                         reasoning_mode="on", thinking_profile="llamacpp",
+                         thinking_budget=1024,
+                         thinking_budget_message="Хватит.[/THINK]")
+    prof.complete("п")
+    assert recorder[0]["reasoning"]["reasoning_budget_message"] == (
+        "Хватит.[/THINK]")
+
+
+def test_profile_complete_llamacpp_without_tag_keeps_budget(
+        recorder, monkeypatch, caplog):
+    """Без определённого тега текст не шлётся (сервер закроет блок сам),
+    а бюджет остаётся; неудача /props не повторяется на каждый запрос."""
+    calls: list = []
+
+    def no_tag(*a, **k):
+        calls.append(1)
+        return ""
+
+    monkeypatch.setattr(st, "_fetch_llamacpp_end_tag", no_tag)
+    prof = st.LlmProfile(base_url="http://h:1/v1", model="m", logger=LOG,
+                         reasoning_mode="on", thinking_profile="llamacpp",
+                         thinking_budget=2048,
+                         thinking_budget_message="Хватит.")
+    with caplog.at_level(logging.WARNING, logger=LOG.name):
+        prof.complete("п")
+        prof.complete("п")
+    assert len(calls) == 1
+    assert all(c["reasoning"] == {
+        "reasoning_budget_enabled": True,
+        "reasoning_budget_tokens": 2048} for c in recorder)
+    assert any("не удалось определить закрывающий тег" in r.getMessage()
+               for r in caplog.records)
+
+
+def test_profile_complete_llamacpp_without_message_skips_props(
+        recorder, monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("/props не нужен без текста завершения")
+
+    monkeypatch.setattr(st, "_fetch_llamacpp_end_tag", boom)
+    prof = st.LlmProfile(base_url="http://h:1/v1", model="m",
+                         reasoning_mode="on", thinking_profile="llamacpp",
+                         reasoning_effort="low", thinking_budget=1024)
+    prof.complete("п")
+    assert recorder[0]["reasoning"] == {
+        "reasoning_effort": "low",
+        "reasoning_budget_enabled": True,
+        "reasoning_budget_tokens": 1024}
 
 
 # ══════════════════════════════════════════════════════════════════════
